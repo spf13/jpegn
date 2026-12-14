@@ -46,17 +46,9 @@ const dequantLimit = 1 << 13
 
 // dequant scales a coefficient by its quantization factor, saturating.
 func dequant(v int, q uint16) int32 {
-	p := int64(v) * int64(q)
-
-	if p > dequantLimit {
-		return dequantLimit
-	}
-
-	if p < -dequantLimit {
-		return -dequantLimit
-	}
-
-	return int32(p)
+	// Branchless saturation: valid 8-bit coefficients almost never clamp, so a
+	// predictable branch would still mispredict on the ones that do.
+	return int32(max(-dequantLimit, min(dequantLimit, int64(v)*int64(q))))
 }
 
 // decodeBlock decodes a single 8x8 block of a component (Baseline).
@@ -84,22 +76,31 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 
 	// Decode AC coefficients.
 	coef := 1 // coef is the zigzag index.
+
+	// The bit buffer lives in locals across the loop: a symbol reads it up to
+	// three times, and only a refill or a long code needs the decoder fields.
+	buf, bits := d.buf, d.bufBits
+
 	for coef <= 63 {
-		if d.bufBits < 16 && !d.markerHit {
+		if bits < 16 && !d.markerHit {
+			d.buf, d.bufBits = buf, bits
 			d.showBits(16)
+			buf, bits = d.buf, d.bufBits
 		}
 
 		var e int16
-		if d.bufBits >= fastACBits {
-			e = acHuff.fastAC[(d.buf>>uint(d.bufBits-fastACBits))&(1<<fastACBits-1)]
+		if bits >= fastACBits {
+			e = acHuff.fastAC[(buf>>uint(bits-fastACBits))&(1<<fastACBits-1)]
 		}
 
 		if e != 0 {
-			d.bufBits -= int(e & 15)
+			bits -= int(e & 15)
 			coef += int(e>>4) & 15
 			value = int(e >> 8)
 		} else {
+			d.buf, d.bufBits = buf, bits
 			value = d.getVLC(acHuff, &code)
+			buf, bits = d.buf, d.bufBits
 
 			if code == 0 { // EOB (also handles graceful termination at EOF)
 				break
@@ -129,6 +130,8 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 
 		coef++
 	}
+
+	d.buf, d.bufBits = buf, bits
 
 	// Perform IDCT (in-place into the output pixel buffer).
 	// Use scaled IDCT if scaling is enabled

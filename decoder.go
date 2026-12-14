@@ -942,17 +942,9 @@ func (d *decoder) decodeSOF(configOnly bool) error {
 		}
 	}
 
-	// Allocate the final RGBA buffer if we know we will need it
-	if !configOnly && !d.probe && (d.toRGBA || d.rgbOutput() || d.autoRotate) {
-		rgbaSize := d.width * d.height * 4
-		if rgbaSize <= 0 && (d.width > 0 && d.height > 0) {
-			return ErrOutOfMemory
-		}
-
-		if rgbaSize > 0 {
-			d.pixels = make([]byte, rgbaSize)
-		}
-	}
+	// The final RGBA buffer is allocated when the decode produces one (see
+	// decode), not here: AutoRotate alone does not force RGBA, and the EXIF
+	// orientation is not necessarily known before this SOF is reached.
 
 	if d.length > 0 {
 		return d.skip(d.length)
@@ -1693,8 +1685,12 @@ markerLoop:
 	needsRGBA := d.toRGBA || d.rgbOutput() || (needsRotation && d.ncomp == 4)
 
 	if needsRGBA {
-		if d.pixels == nil && (d.width > 0 && d.height > 0) {
-			return nil, ErrInternal
+		if d.pixels == nil {
+			if d.width <= 0 || d.height <= 0 {
+				return nil, ErrInternal
+			}
+
+			d.pixels = make([]byte, d.width*d.height*4)
 		}
 
 		if err := d.convert(); err != nil {
