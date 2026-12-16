@@ -1,0 +1,139 @@
+package jpegn
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"image"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// decodeParityCase pins one decode's exact output: type, bounds, strides, and
+// every stored sample. The hashes were taken from the decoder before the
+// entropy and scan-loop rework that followed, so any drift in a block's
+// coefficients, chroma planes, or output geometry shows up here.
+type decodeParityCase struct {
+	file string
+	opts *Options
+	want string
+}
+
+func parityPixelHash(img image.Image) string {
+	h := sha256.New()
+
+	switch m := img.(type) {
+	case *image.YCbCr:
+		b := m.Rect
+		fmt.Fprintf(h, "ycbcr:%d,%d,%dx%d:y%d:c%d:", b.Min.X, b.Min.Y, b.Dx(), b.Dy(), m.YStride, m.CStride)
+		_, _ = h.Write(m.Y)
+		_, _ = h.Write(m.Cb)
+		_, _ = h.Write(m.Cr)
+	case *image.Gray:
+		fmt.Fprintf(h, "gray:%d,%d,%dx%d:s%d:", m.Rect.Min.X, m.Rect.Min.Y, m.Rect.Dx(), m.Rect.Dy(), m.Stride)
+		_, _ = h.Write(m.Pix)
+	case *image.RGBA:
+		fmt.Fprintf(h, "rgba:%d,%d,%dx%d:s%d:", m.Rect.Min.X, m.Rect.Min.Y, m.Rect.Dx(), m.Rect.Dy(), m.Stride)
+		_, _ = h.Write(m.Pix)
+	case *image.NRGBA:
+		fmt.Fprintf(h, "nrgba:%d,%d,%dx%d:s%d:", m.Rect.Min.X, m.Rect.Min.Y, m.Rect.Dx(), m.Rect.Dy(), m.Stride)
+		_, _ = h.Write(m.Pix)
+	default:
+		b := img.Bounds()
+		fmt.Fprintf(h, "%T:%dx%d:", img, b.Dx(), b.Dy())
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestDecodeParityPinned(t *testing.T) {
+	cases := []decodeParityCase{
+		{"test.420.jpg", nil, "460772828e59f0146214eed16722863f4415ef87f49311c8ab26ce863c42f7e9"},
+		{"test.420.odd.jpg", nil, "051297d47c360a3f537332a4097cb7bf00e383f7d2d7c65b6152574bf8e881d8"},
+		{"test.420.noninterleaved.jpg", nil, "651157f699aec53e16a84833eeb58ec50cc2696feb9900522109f786a7845fac"},
+		{"test.422.jpg", nil, "0589a80937e2a11b0c15979fc100590227dca74c9083f9e0a56e2fda123519c6"},
+		{"test.444.jpg", nil, "c5a085288488f91a13b24e182d361b06413fe8a6ddb87fa75ffcfb3dad22bbcd"},
+		{"test.411.jpg", nil, "99d0eff049da5300c8c0922ff4162a5df5949261e257b26129eebe9559bc6e2b"},
+		{"test.gray.jpg", nil, "3ab9ee21adb648649523814b2a1a4596e546cdb0571f9cd37b520aca8cd057d6"},
+		{"test.420.progressive.jpg", nil, "460772828e59f0146214eed16722863f4415ef87f49311c8ab26ce863c42f7e9"},
+		{"test.420.progressive.rst.jpg", nil, "9088c845aecc06db35c957c5c658095ec13cb45e2f3d6e59b6fe445ea80ef9cb"},
+		{"test.420.orientation.jpg", &Options{AutoRotate: true}, "4c05bc64802faa8883b03a47fa582d2fcbe31951820e468242b9653d96202000"},
+		{"test.420.jpg", &Options{ScaleDenom: 2}, "652e8e8edb805a716e82866dba36462ab693a338cbcaabd094201a727325458b"},
+		{"test.420.jpg", &Options{ScaleDenom: 4}, "6317fe9fbe2cef4ec60a6b7c3eaabcef53d718e7bf103555a6cf02c5c9bd9558"},
+		{"test.420.jpg", &Options{ScaleDenom: 8}, "bdc1ebe95fda5de255967bec0b44142e46c9793d47ddf079ae63de0519d39c52"},
+		{"test.420.jpg", &Options{ToRGBA: true}, "b609a528713dd5ccc3e54f69bc1ebe0369259322c26e25205fdb79a93776d0ab"},
+	}
+
+	for _, tc := range cases {
+		data, err := os.ReadFile(filepath.Join("testdata", tc.file))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+
+		img, err := Decode(bytes.NewReader(data), tc.opts)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+
+		if got := parityPixelHash(img); got != tc.want {
+			t.Errorf("%s (opts %+v): decoded pixels hash to %s, want %s", tc.file, tc.opts, got, tc.want)
+		}
+	}
+}
+
+// orientationTagged splices an EXIF orientation segment in after SOI.
+func orientationTagged(data []byte, orientation uint16) []byte {
+	payload := []byte{'E', 'x', 'i', 'f', 0, 0,
+		'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+		0x01, 0x00, // one IFD entry
+		0x12, 0x01, // Orientation
+		0x03, 0x00, // SHORT
+		0x01, 0x00, 0x00, 0x00, // count 1
+		0, 0, 0, 0, // value, filled below
+		0x00, 0x00, 0x00, 0x00, // no next IFD
+	}
+	payload[24] = byte(orientation)
+	payload[25] = byte(orientation >> 8)
+
+	segLen := len(payload) + 2
+	seg := []byte{0xFF, 0xE1, byte(segLen >> 8), byte(segLen)}
+
+	out := make([]byte, 0, len(data)+len(seg)+len(payload))
+	out = append(out, data[:2]...)
+	out = append(out, seg...)
+	out = append(out, payload...)
+
+	return append(out, data[2:]...)
+}
+
+// TestDecodeParityCMYKAutoRotate pins the four-component AutoRotate path: a
+// CMYK frame is the one case that stays RGBA after rotation and the only one
+// whose final buffer is allocated after the EXIF segment is read.
+func TestDecodeParityCMYKAutoRotate(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "test.cmyk.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	img, err := Decode(bytes.NewReader(orientationTagged(data, 6)), &Options{AutoRotate: true})
+	if err != nil {
+		t.Fatalf("decoding the rotated CMYK frame: %v", err)
+	}
+
+	ref, err := Decode(bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b, rb := img.Bounds(), ref.Bounds()
+	if b.Dx() != rb.Dy() || b.Dy() != rb.Dx() {
+		t.Fatalf("rotated bounds are %dx%d, want the transposed %dx%d", b.Dx(), b.Dy(), rb.Dy(), rb.Dx())
+	}
+
+	const want = "ab590cbb23cff03ae764248df8155c4cca16f888d2c9673e4f2da8d54c29a602"
+	if got := parityPixelHash(img); got != want {
+		t.Errorf("rotated CMYK pixels hash to %s, want %s", got, want)
+	}
+}

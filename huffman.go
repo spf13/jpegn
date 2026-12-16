@@ -6,6 +6,10 @@ const huffLUTBits = 8
 // fastACBits is the look-ahead size of the fused AC table.
 const fastACBits = 9
 
+// fastDCBits is the look-ahead size of the fused DC table: the widest window
+// that still leaves room for a code and its magnitude bits in one peek.
+const fastDCBits = huffLUTBits
+
 // huffTable is a canonical Huffman decoding table.
 type huffTable struct {
 	// lut maps huffLUTBits of look-ahead to symbol<<8|length; zero means a longer code.
@@ -13,6 +17,10 @@ type huffTable struct {
 
 	// fastAC maps fastACBits of look-ahead to value<<8|run<<4|length; zero means use getVLC.
 	fastAC [1 << fastACBits]int16
+
+	// fastDC maps fastDCBits of look-ahead to length<<8|magnitude-bits for a
+	// code whose value bits also fit in the window; zero means use getVLC.
+	fastDC [1 << fastDCBits]int16
 
 	// For length l in [9,16]: code c is valid if c <= maxcode[l], symbol values[c+delta[l]].
 	maxcode [17]int32
@@ -97,8 +105,24 @@ func buildHuff(t *huffTable, counts *[16]uint8, values []byte) error {
 	}
 
 	buildFastAC(t)
+	buildFastDC(t)
 
 	return nil
+}
+
+// buildFastDC derives t.fastDC from t.lut: one 8-bit window holds both the code
+// and its magnitude bits, so the DC symbol needs no second lookup.
+func buildFastDC(t *huffTable) {
+	for i := range t.fastDC {
+		e := t.lut[i]
+		l, size := int(e&0xFF), int(e>>8)&15
+
+		t.fastDC[i] = 0
+
+		if l != 0 && l+size <= fastDCBits {
+			t.fastDC[i] = int16(l<<8 | size)
+		}
+	}
 }
 
 // buildFastAC derives t.fastAC from t.lut.

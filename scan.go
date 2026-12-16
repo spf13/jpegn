@@ -66,8 +66,26 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 	dcHuff := d.dcHuff[c.dcTabSel]
 	acHuff := d.acHuff[c.acTabSel]
 
-	// Decode DC coefficient.
-	value = d.getVLC(dcHuff, nil)
+	// Decode DC coefficient. The fused table covers codes that, with their
+	// magnitude bits, fit in one fastDCBits window; anything else (a longer
+	// code, a short buffer) falls back to the full VLC path.
+	value = 0
+
+	if bits := d.bufBits; bits >= fastDCBits {
+		if e := dcHuff.fastDC[(d.buf>>uint(bits-fastDCBits))&(1<<fastDCBits-1)]; e != 0 {
+			l, size := int(e>>8), int(e&15)
+			bits -= l + size
+			d.bufBits = bits
+
+			if size != 0 {
+				value = signExtend(int(d.buf>>uint(bits))&(1<<size-1), size)
+			}
+		} else {
+			value = d.getVLC(dcHuff, nil)
+		}
+	} else {
+		value = d.getVLC(dcHuff, nil)
+	}
 	// Note: Baseline scans should generally not hit markers during getVLC unexpectedly.
 	// If they do, we might proceed with potentially corrupted data if d.markerHit isn't checked here.
 
@@ -463,6 +481,57 @@ func (d *decoder) decodeScanBaseline(nCompScan int, scanComp [4]int) error {
 	outBlockW := 8 / d.scaleDenom
 	outBlockH := 8 / d.scaleDenom
 
+	// Without restart markers the grid is walked directly: the block offset
+	// advances by one output block per column, so the per-MCU division, the
+	// closure call, and the repeated component indexing all disappear. The
+	// restart-interval path below keeps the indexed unit it resynchronizes on.
+	if d.rstInterval == 0 {
+		if nCompScan == 1 {
+			c := &d.comp[scanComp[0]]
+			rowStep := outBlockH * c.stride
+
+			for by := 0; by < c.blocksPerCol; by++ {
+				off := by * rowStep
+				for bx := 0; bx < c.blocksPerLine; bx++ {
+					d.decodeBlock(c, off)
+					off += outBlockW
+				}
+			}
+
+			d.alignAndRewind()
+
+			return nil
+		}
+
+		var comps [4]*component
+		for k := 0; k < nCompScan; k++ {
+			comps[k] = &d.comp[scanComp[k]]
+		}
+
+		for mby := 0; mby < d.mbHeight; mby++ {
+			for mbx := 0; mbx < d.mbWidth; mbx++ {
+				for k := 0; k < nCompScan; k++ {
+					c := comps[k]
+					rowStep := outBlockH * c.stride
+
+					for sby := 0; sby < c.ssY; sby++ {
+						off := (mby*c.ssY+sby)*rowStep + mbx*c.ssX*outBlockW
+						for sbx := 0; sbx < c.ssX; sbx++ {
+							d.decodeBlock(c, off)
+							off += outBlockW
+						}
+					}
+				}
+			}
+		}
+
+		d.alignAndRewind()
+
+		return nil
+	}
+
+	// Restart intervals resynchronize on the MCU index, so they keep the
+	// indexed unit; the plain grid above already returned for that case.
 	var total int
 
 	var decodeUnit func(i int)
@@ -496,13 +565,7 @@ func (d *decoder) decodeScanBaseline(nCompScan int, scanComp [4]int) error {
 		}
 	}
 
-	if d.rstInterval > 0 {
-		d.decodeScanBaselineRestart(total, decodeUnit)
-	} else {
-		for i := 0; i < total; i++ {
-			decodeUnit(i)
-		}
-	}
+	d.decodeScanBaselineRestart(total, decodeUnit)
 
 	// After all MCUs are decoded, we must finalize the bitstream synchronization.
 	d.alignAndRewind()
