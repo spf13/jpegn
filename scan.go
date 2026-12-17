@@ -1,5 +1,7 @@
 package jpegn
 
+import "math/bits"
+
 // Entropy Decoding
 
 // getHuffSymbol decodes a Huffman symbol from the bitstream without reading
@@ -344,7 +346,8 @@ func (d *decoder) decodeScanProgressiveDC(nCompScan int, scanComp [4]int, ah, al
 	dcBlocks:
 		for by := 0; by < c.blocksPerCol; by++ {
 			for bx := 0; bx < c.blocksPerLine; bx++ {
-				coeffOffset := (by*c.nBlocksX + bx) * 64
+				blockIndex := by*c.nBlocksX + bx
+				coeffOffset := blockIndex * 64
 
 				// Bounds check
 				if coeffOffset+64 > len(c.coeffs) {
@@ -361,13 +364,19 @@ func (d *decoder) decodeScanProgressiveDC(nCompScan int, scanComp [4]int, ah, al
 
 					// Always update predictor and store coefficient
 					c.dcPred += diff
-					c.coeffs[coeffOffset] = int32(c.dcPred) << al
+					v := int16(c.dcPred << al)
+					c.coeffs[coeffOffset] = v
+					if v != 0 {
+						c.masks[blockIndex] |= 1
+					} else {
+						c.masks[blockIndex] &^= 1
+					}
 					blocksProcessed++
 				} else {
 					// Refinement pass - try to get a bit, getBit will return 0 if no data
-					bit := d.getBit()
-					if bit > 0 {
-						c.coeffs[coeffOffset] |= int32(1 << al)
+					if d.getBit() > 0 {
+						c.coeffs[coeffOffset] |= int16(1 << al)
+						c.masks[blockIndex] |= 1
 					}
 
 					blocksProcessed++
@@ -429,7 +438,13 @@ func (d *decoder) decodeScanProgressiveDC(nCompScan int, scanComp [4]int, ah, al
 
 							// Update predictor and store coefficient
 							c.dcPred += diff
-							c.coeffs[coeffOffset] = int32(c.dcPred) << al
+							v := int16(c.dcPred << al)
+							c.coeffs[coeffOffset] = v
+							if v != 0 {
+								c.masks[blockIndex] |= 1
+							} else {
+								c.masks[blockIndex] &^= 1
+							}
 						} else {
 							// Refinement pass
 							if d.bufBits == 0 && (d.markerHit || d.size == 0) {
@@ -437,9 +452,9 @@ func (d *decoder) decodeScanProgressiveDC(nCompScan int, scanComp [4]int, ah, al
 								continue
 							}
 
-							bit := d.getBit()
-							if bit > 0 {
-								c.coeffs[coeffOffset] |= int32(1 << al)
+							if d.getBit() > 0 {
+								c.coeffs[coeffOffset] |= int16(1 << al)
+								c.masks[blockIndex] |= 1
 							}
 						}
 					}
@@ -645,10 +660,11 @@ func (d *decoder) decodeScanProgressiveAC(nCompScan int, scanComp [4]int, ss, se
 acBlocks:
 	for by := 0; by < c.blocksPerCol; by++ {
 		for bx := 0; bx < c.blocksPerLine; bx++ {
-			coeffOffset := (by*c.nBlocksX + bx) * 64
+			maskIndex := by*c.nBlocksX + bx
+			coeffOffset := maskIndex * 64
 
 			// Bounds check for coefficient buffer
-			if coeffOffset+64 > len(c.coeffs) {
+			if coeffOffset+64 > len(c.coeffs) || maskIndex >= len(c.masks) {
 				break acBlocks
 			}
 
@@ -657,7 +673,7 @@ acBlocks:
 				// Apply EOB run - this block gets EOB processing
 				if ah > 0 {
 					// Refinement continues past exhausted data; getBit returns 0.
-					d.refineBlockEOB(c, coeffOffset, ss, se, al)
+					d.refineBlockEOB(c, coeffOffset, maskIndex, ss, se, al)
 				}
 				// For first pass (ah == 0), coefficients remain zero (already initialized)
 
@@ -669,7 +685,7 @@ acBlocks:
 				// No active EOB run - try to decode the block.
 				remainingBlocks := totalBlocks - blockIndex
 
-				decodeFunc(c, coeffOffset, ss, se, al, blockIndex, remainingBlocks)
+				decodeFunc(c, coeffOffset, ss, se, al, maskIndex, remainingBlocks)
 
 				blocksExplicitlyProcessed++
 			}
@@ -765,7 +781,11 @@ func (d *decoder) decodeBlockACFirst(c *component, offset, ss, se, al, blockInde
 		}
 
 		nat := zz[k]
-		coefs[nat] = int32(val << al)
+		v := int16(val << al)
+		coefs[nat] = v
+		if v != 0 {
+			c.masks[blockIndex] |= 1 << uint(k)
+		}
 
 		k++
 	}
@@ -780,21 +800,23 @@ func (d *decoder) decodeBlockACRefine(c *component, offset, ss, se, al, blockInd
 
 	acHuff := d.acHuff[c.acTabSel]
 	delta := int32(1 << al)
-	coefs := c.coeffs[offset : offset+64 : offset+64]
 
-	if err := d.refineBlock(coefs, acHuff, int32(ss), int32(se), delta, blockIndex, remainingBlocks, false); err != nil {
-		// Error handling (e.g., if refineBlock returned an error, though currently it only returns nil)
-		return
-	}
+	d.refineBlock(c, offset, &c.masks[blockIndex], acHuff, int32(ss), int32(se), delta, remainingBlocks)
 }
 
-// refineBlock implements progressive AC refinement working directly on coefficient slice.
-func (d *decoder) refineBlock(coefs []int32, t *huffTable, zigStart, zigEnd, delta int32, blockIndex, remainingBlocks int, trace bool) error {
-	zig := zigStart
+// bandMask returns the block-mask word covering zigzag positions lo..hi.
+func bandMask(lo, hi int) uint64 {
+	return (^uint64(0) >> (63 - uint(hi))) & (^uint64(0) << uint(lo))
+}
 
-	// This block is not in an EOB run, so decode its coefficient data.
-	newCoeffs := 0
-	refinements := 0
+// refineBlock implements progressive AC refinement working directly on the
+// block's coefficients and its non-zero mask word.
+func (d *decoder) refineBlock(c *component, offset int, mask *uint64, t *huffTable, zigStart, zigEnd, delta int32, remainingBlocks int) {
+	coefs := c.coeffs[offset : offset+64 : offset+64]
+	band := bandMask(int(zigStart), int(zigEnd))
+	m := *mask
+
+	zig := zigStart
 
 loop:
 	for zig <= zigEnd {
@@ -814,8 +836,6 @@ loop:
 		} else {
 			symbol = d.getHuffSymbol(t)
 		}
-
-		// If getHuffSymbol hit a marker, it might return 0 or a partial symbol. We proceed.
 
 		val0 := int32(symbol >> 4)   // run of zeroes
 		val1 := int32(symbol & 0x0f) // category/size
@@ -844,8 +864,6 @@ loop:
 			if bit == 0 {
 				z = -z
 			}
-
-			newCoeffs++
 		default:
 			// Invalid symbol for a refinement scan
 			// We continue processing as best effort, though the stream is technically invalid.
@@ -855,8 +873,7 @@ loop:
 		// R counts zero coefficients to skip; non-zero ones are refined in passing.
 		nz := val0
 		for zig <= zigEnd {
-			u := zz[zig]
-			if coefs[u] == 0 {
+			if (m>>uint(zig))&1 == 0 {
 				if nz == 0 {
 					// Found target zero position - place coefficient here
 					break
@@ -865,14 +882,13 @@ loop:
 			} else {
 				// Refine existing non-zero coefficient
 				// getBit() returns 0 gracefully if markerHit or EOF
-				bit := d.getBit()
-				if bit != 0 {
+				if d.getBit() != 0 {
+					u := zz[zig]
 					if coefs[u] >= 0 {
-						coefs[u] += delta
+						coefs[u] += int16(delta)
 					} else {
-						coefs[u] -= delta
+						coefs[u] -= int16(delta)
 					}
-					refinements++
 				}
 			}
 			zig++
@@ -884,55 +900,57 @@ loop:
 
 		// Set new coefficient if we have one
 		if z != 0 {
-			coefs[zz[zig]] = z
+			coefs[zz[zig]] = int16(z)
+			m |= 1 << uint(zig)
 		}
 
 		zig++
 	}
 
-	// Refine any remaining non-zero coefficients in this block (if loop broke due to EOB run starting)
-	// This refinement must happen before the EOB run takes effect for the subsequent blocks.
-	for zig <= zigEnd {
-		u := zz[zig]
-		if coefs[u] != 0 {
-			// getBit() returns 0 gracefully if markerHit or EOF
-			bit := d.getBit()
-			if bit != 0 {
-				if coefs[u] >= 0 {
-					coefs[u] += delta
-				} else {
-					coefs[u] -= delta
-				}
-				refinements++
+	// Refine any remaining non-zero coefficients in this block (if loop broke
+	// due to an EOB run starting). This refinement must happen before the EOB
+	// run takes effect for the subsequent blocks. The mask enumerates the
+	// non-zero positions directly, in ascending zigzag order.
+	rest := m & (^uint64(0) << uint(zig)) & band
+	for rest != 0 {
+		k := bits.TrailingZeros64(rest)
+		rest &= rest - 1
+
+		if d.getBit() != 0 {
+			u := zz[k]
+			if coefs[u] >= 0 {
+				coefs[u] += int16(delta)
+			} else {
+				coefs[u] -= int16(delta)
 			}
 		}
-		zig++
 	}
 
-	return nil
+	*mask = m
 }
 
 // refineBlockEOB refines existing non-zero coefficients in a block during EOB run processing
-func (d *decoder) refineBlockEOB(c *component, offset, ss, se, al int) {
+func (d *decoder) refineBlockEOB(c *component, offset, blockIndex, ss, se, al int) {
 	if offset+64 > len(c.coeffs) {
 		return
 	}
 
 	coefs := c.coeffs[offset : offset+64 : offset+64]
-	delta := int32(1 << al)
+	delta := int16(1 << al)
 
 	// Refine existing non-zero coefficients in the spectral range
 	// getBit() returns 0 gracefully if markerHit or EOF
-	for k := ss; k <= se; k++ {
-		nat := zz[k]
-		if coefs[nat] != 0 {
-			bit := d.getBit()
-			if bit != 0 {
-				if coefs[nat] >= 0 {
-					coefs[nat] += delta
-				} else {
-					coefs[nat] -= delta
-				}
+	m := c.masks[blockIndex] & bandMask(ss, se)
+	for m != 0 {
+		k := bits.TrailingZeros64(m)
+		m &= m - 1
+
+		u := zz[k]
+		if d.getBit() != 0 {
+			if coefs[u] >= 0 {
+				coefs[u] += delta
+			} else {
+				coefs[u] -= delta
 			}
 		}
 	}
@@ -1016,6 +1034,7 @@ func (d *decoder) postProcessProgressive() error {
 
 		// Free coefficients to save memory
 		c.coeffs = nil
+		c.masks = nil
 	}
 
 	return nil

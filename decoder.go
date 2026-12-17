@@ -13,18 +13,19 @@ import (
 
 // component stores information about a single color component (e.g., Y, Cb, or Cr).
 type component struct {
-	id                 int     // Component identifier (e.g., 1 for Y, 2 for Cb, 3 for Cr).
-	ssX, ssY           int     // Subsampling factors for X and Y axes.
-	width, height      int     // Dimensions of this component in pixels.
-	nBlocksX, nBlocksY int     // MCU-padded dimensions in blocks (buffer stride).
-	blocksPerLine      int     // True blocks per line, for non-interleaved scans.
-	blocksPerCol       int     // True block rows, for non-interleaved scans.
-	stride             int     // The number of bytes from one row of pixels to the next.
-	qtSel              int     // Quantization table selector.
-	acTabSel, dcTabSel int     // Huffman table selectors for AC and DC coefficients.
-	dcPred             int     // DC prediction value for differential coding.
-	pixels             []byte  // Decoded pixel data for this component (used in baseline).
-	coeffs             []int32 // Stores DCT coefficients for progressive mode (natural order).
+	id                 int      // Component identifier (e.g., 1 for Y, 2 for Cb, 3 for Cr).
+	ssX, ssY           int      // Subsampling factors for X and Y axes.
+	width, height      int      // Dimensions of this component in pixels.
+	nBlocksX, nBlocksY int      // MCU-padded dimensions in blocks (buffer stride).
+	blocksPerLine      int      // True blocks per line, for non-interleaved scans.
+	blocksPerCol       int      // True block rows, for non-interleaved scans.
+	stride             int      // The number of bytes from one row of pixels to the next.
+	qtSel              int      // Quantization table selector.
+	acTabSel, dcTabSel int      // Huffman table selectors for AC and DC coefficients.
+	dcPred             int      // DC prediction value for differential coding.
+	pixels             []byte   // Decoded pixel data for this component (used in baseline).
+	coeffs             []int16  // Stores DCT coefficients for progressive mode (natural order).
+	masks              []uint64 // One bit per zigzag position of a block, set when its coefficient is non-zero.
 }
 
 // decoder holds the state of the JPEG decoding process.
@@ -924,7 +925,8 @@ func (d *decoder) decodeSOF(configOnly bool) error {
 
 				if coeffSize > 0 {
 					// initialize to zero, required for progressive decoding.
-					c.coeffs = make([]int32, coeffSize)
+					c.coeffs = make([]int16, coeffSize)
+					c.masks = make([]uint64, c.nBlocksX*c.nBlocksY)
 				}
 
 				// c.pixels will be allocated in postProcessProgressive.

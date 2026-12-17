@@ -14,7 +14,9 @@ import (
 // decodeParityCase pins one decode's exact output: type, bounds, strides, and
 // every stored sample. The hashes were taken from the decoder before the
 // entropy and scan-loop rework that followed, so any drift in a block's
-// coefficients, chroma planes, or output geometry shows up here.
+// coefficients, chroma planes, or output geometry shows up here. The
+// progressive entries cover every sampling the decoder accepts, odd geometry,
+// restart markers, and the scaled and RGBA output paths.
 type decodeParityCase struct {
 	file string
 	opts *Options
@@ -64,6 +66,19 @@ func TestDecodeParityPinned(t *testing.T) {
 		{"test.420.jpg", &Options{ScaleDenom: 4}, "6317fe9fbe2cef4ec60a6b7c3eaabcef53d718e7bf103555a6cf02c5c9bd9558"},
 		{"test.420.jpg", &Options{ScaleDenom: 8}, "bdc1ebe95fda5de255967bec0b44142e46c9793d47ddf079ae63de0519d39c52"},
 		{"test.420.jpg", &Options{ToRGBA: true}, "b609a528713dd5ccc3e54f69bc1ebe0369259322c26e25205fdb79a93776d0ab"},
+		{"test.410.progressive.jpg", nil, "a2403669d4e05d2ad81f456841d1cece47af245e251a4b36847710ef09cffc53"},
+		{"test.411.progressive.jpg", nil, "99d0eff049da5300c8c0922ff4162a5df5949261e257b26129eebe9559bc6e2b"},
+		{"test.422.progressive.jpg", nil, "0589a80937e2a11b0c15979fc100590227dca74c9083f9e0a56e2fda123519c6"},
+		{"test.440.progressive.jpg", nil, "7bcd5efdb56c9048975d759cdf56f0308658326cc98a272926f8ccdaddddaa8c"},
+		{"test.444.progressive.jpg", nil, "c5a085288488f91a13b24e182d361b06413fe8a6ddb87fa75ffcfb3dad22bbcd"},
+		{"test.gray.progressive.jpg", nil, "3ab9ee21adb648649523814b2a1a4596e546cdb0571f9cd37b520aca8cd057d6"},
+		{"test.rgb.progressive.jpg", nil, "c540ce10a2b06c7e35969019d0d90189c5b6b30b98d5cd2539b62f57b197c10b"},
+		{"test.420.progressive.odd.jpg", nil, "e00c9145033098427eb6689553cb2448f5e9ca6cf75fa8ac5ea090efe675928c"},
+		{"test.420.progressive.jpg", &Options{ScaleDenom: 2}, "652e8e8edb805a716e82866dba36462ab693a338cbcaabd094201a727325458b"},
+		{"test.420.progressive.jpg", &Options{ScaleDenom: 4}, "6317fe9fbe2cef4ec60a6b7c3eaabcef53d718e7bf103555a6cf02c5c9bd9558"},
+		{"test.420.progressive.jpg", &Options{ScaleDenom: 8}, "bdc1ebe95fda5de255967bec0b44142e46c9793d47ddf079ae63de0519d39c52"},
+		{"test.420.progressive.jpg", &Options{ToRGBA: true}, "b609a528713dd5ccc3e54f69bc1ebe0369259322c26e25205fdb79a93776d0ab"},
+		{"test.420.progressive.odd.jpg", &Options{ScaleDenom: 2}, "9b6e6f5bb06478a88d411ea0e30c5a393a35083ca3c3d2ec3ab74c93ed6f112c"},
 	}
 
 	for _, tc := range cases {
