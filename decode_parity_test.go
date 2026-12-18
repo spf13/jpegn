@@ -9,6 +9,7 @@ import (
 	"image"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,9 +20,10 @@ import (
 // progressive entries cover every sampling the decoder accepts, odd geometry,
 // restart markers, and the scaled and RGBA output paths.
 type decodeParityCase struct {
-	file string
-	opts *Options
-	want string
+	file  string
+	opts  *Options
+	want  string // AAN IDCT: the scalar and SSE paths
+	islow string // ISLOW IDCT: the AVX2 path; empty when the case runs no 8x8 IDCT
 }
 
 func parityPixelHash(img image.Image) string {
@@ -52,34 +54,58 @@ func parityPixelHash(img image.Image) string {
 }
 
 func TestDecodeParityPinned(t *testing.T) {
+	eachTier(t, testDecodeParityPinned)
+}
+
+func testDecodeParityPinned(t *testing.T) {
 	cases := []decodeParityCase{
-		{"test.420.jpg", nil, "460772828e59f0146214eed16722863f4415ef87f49311c8ab26ce863c42f7e9"},
-		{"test.420.odd.jpg", nil, "051297d47c360a3f537332a4097cb7bf00e383f7d2d7c65b6152574bf8e881d8"},
-		{"test.420.noninterleaved.jpg", nil, "651157f699aec53e16a84833eeb58ec50cc2696feb9900522109f786a7845fac"},
-		{"test.422.jpg", nil, "0589a80937e2a11b0c15979fc100590227dca74c9083f9e0a56e2fda123519c6"},
-		{"test.444.jpg", nil, "c5a085288488f91a13b24e182d361b06413fe8a6ddb87fa75ffcfb3dad22bbcd"},
-		{"test.411.jpg", nil, "99d0eff049da5300c8c0922ff4162a5df5949261e257b26129eebe9559bc6e2b"},
-		{"test.gray.jpg", nil, "3ab9ee21adb648649523814b2a1a4596e546cdb0571f9cd37b520aca8cd057d6"},
-		{"test.420.progressive.jpg", nil, "460772828e59f0146214eed16722863f4415ef87f49311c8ab26ce863c42f7e9"},
-		{"test.420.progressive.rst.jpg", nil, "9088c845aecc06db35c957c5c658095ec13cb45e2f3d6e59b6fe445ea80ef9cb"},
-		{"test.420.orientation.jpg", &Options{AutoRotate: true}, "4c05bc64802faa8883b03a47fa582d2fcbe31951820e468242b9653d96202000"},
-		{"test.420.jpg", &Options{ScaleDenom: 2}, "652e8e8edb805a716e82866dba36462ab693a338cbcaabd094201a727325458b"},
-		{"test.420.jpg", &Options{ScaleDenom: 4}, "6317fe9fbe2cef4ec60a6b7c3eaabcef53d718e7bf103555a6cf02c5c9bd9558"},
-		{"test.420.jpg", &Options{ScaleDenom: 8}, "bdc1ebe95fda5de255967bec0b44142e46c9793d47ddf079ae63de0519d39c52"},
-		{"test.420.jpg", &Options{ToRGBA: true}, "b609a528713dd5ccc3e54f69bc1ebe0369259322c26e25205fdb79a93776d0ab"},
-		{"test.410.progressive.jpg", nil, "a2403669d4e05d2ad81f456841d1cece47af245e251a4b36847710ef09cffc53"},
-		{"test.411.progressive.jpg", nil, "99d0eff049da5300c8c0922ff4162a5df5949261e257b26129eebe9559bc6e2b"},
-		{"test.422.progressive.jpg", nil, "0589a80937e2a11b0c15979fc100590227dca74c9083f9e0a56e2fda123519c6"},
-		{"test.440.progressive.jpg", nil, "7bcd5efdb56c9048975d759cdf56f0308658326cc98a272926f8ccdaddddaa8c"},
-		{"test.444.progressive.jpg", nil, "c5a085288488f91a13b24e182d361b06413fe8a6ddb87fa75ffcfb3dad22bbcd"},
-		{"test.gray.progressive.jpg", nil, "3ab9ee21adb648649523814b2a1a4596e546cdb0571f9cd37b520aca8cd057d6"},
-		{"test.rgb.progressive.jpg", nil, "c540ce10a2b06c7e35969019d0d90189c5b6b30b98d5cd2539b62f57b197c10b"},
-		{"test.420.progressive.odd.jpg", nil, "e00c9145033098427eb6689553cb2448f5e9ca6cf75fa8ac5ea090efe675928c"},
-		{"test.420.progressive.jpg", &Options{ScaleDenom: 2}, "652e8e8edb805a716e82866dba36462ab693a338cbcaabd094201a727325458b"},
-		{"test.420.progressive.jpg", &Options{ScaleDenom: 4}, "6317fe9fbe2cef4ec60a6b7c3eaabcef53d718e7bf103555a6cf02c5c9bd9558"},
-		{"test.420.progressive.jpg", &Options{ScaleDenom: 8}, "bdc1ebe95fda5de255967bec0b44142e46c9793d47ddf079ae63de0519d39c52"},
-		{"test.420.progressive.jpg", &Options{ToRGBA: true}, "b609a528713dd5ccc3e54f69bc1ebe0369259322c26e25205fdb79a93776d0ab"},
-		{"test.420.progressive.odd.jpg", &Options{ScaleDenom: 2}, "9b6e6f5bb06478a88d411ea0e30c5a393a35083ca3c3d2ec3ab74c93ed6f112c"},
+		{"test.420.jpg", nil, "460772828e59f0146214eed16722863f4415ef87f49311c8ab26ce863c42f7e9",
+			"74e0157e15107abdb0d1b5765799acc45144fb63c3f483f6c941a9d8fc78dd05"},
+		{"test.420.odd.jpg", nil, "051297d47c360a3f537332a4097cb7bf00e383f7d2d7c65b6152574bf8e881d8",
+			"858ae78671fe9f8836de901ad62834b447c3d5aace15bc40d1117c99dbbc89e6"},
+		{"test.420.noninterleaved.jpg", nil, "651157f699aec53e16a84833eeb58ec50cc2696feb9900522109f786a7845fac",
+			"9a4fc8607d304e661c6d7a9ccd5427e690bc074def50a646a1bb4d1ab8c30561"},
+		{"test.422.jpg", nil, "0589a80937e2a11b0c15979fc100590227dca74c9083f9e0a56e2fda123519c6",
+			"f8786431b924b3494a903a59e8af5b527478f985a3d4f9bc5a2932bc73de3e61"},
+		{"test.444.jpg", nil, "c5a085288488f91a13b24e182d361b06413fe8a6ddb87fa75ffcfb3dad22bbcd",
+			"4cb71bc64a4477ae574e2f80c87302bcb7b1fa07a2d5b82284c6f0538555ccc9"},
+		{"test.411.jpg", nil, "99d0eff049da5300c8c0922ff4162a5df5949261e257b26129eebe9559bc6e2b",
+			"b923da5c824a6e6dcb959e4c6ecc3d1b002869d7df9a715664f4598585f4a700"},
+		{"test.gray.jpg", nil, "3ab9ee21adb648649523814b2a1a4596e546cdb0571f9cd37b520aca8cd057d6",
+			"51381fba543c9a6fdca072238b487d89321ab4615875b8dc9e0d7fa15e643479"},
+		{"test.420.progressive.jpg", nil, "460772828e59f0146214eed16722863f4415ef87f49311c8ab26ce863c42f7e9",
+			"74e0157e15107abdb0d1b5765799acc45144fb63c3f483f6c941a9d8fc78dd05"},
+		{"test.420.progressive.rst.jpg", nil, "9088c845aecc06db35c957c5c658095ec13cb45e2f3d6e59b6fe445ea80ef9cb",
+			"e680d6a776a059c1ace46b6594c0a56efeefd646d27993fa0837a4cc4a7e4d35"},
+		{"test.420.orientation.jpg", &Options{AutoRotate: true}, "4c05bc64802faa8883b03a47fa582d2fcbe31951820e468242b9653d96202000",
+			"42bc9b4f2c8881a0ad57e0e8c00041a6e044a9614aa534d228beaa80fc7006c8"},
+		{"test.420.jpg", &Options{ScaleDenom: 2}, "652e8e8edb805a716e82866dba36462ab693a338cbcaabd094201a727325458b", ""},
+		{"test.420.jpg", &Options{ScaleDenom: 4}, "6317fe9fbe2cef4ec60a6b7c3eaabcef53d718e7bf103555a6cf02c5c9bd9558", ""},
+		{"test.420.jpg", &Options{ScaleDenom: 8}, "bdc1ebe95fda5de255967bec0b44142e46c9793d47ddf079ae63de0519d39c52", ""},
+		{"test.420.jpg", &Options{ToRGBA: true}, "b609a528713dd5ccc3e54f69bc1ebe0369259322c26e25205fdb79a93776d0ab",
+			"000d00aa1e6d6fd541724a3ce9c48e6518f36229d3f0b4a78c0e69f49c450be3"},
+		{"test.410.progressive.jpg", nil, "a2403669d4e05d2ad81f456841d1cece47af245e251a4b36847710ef09cffc53",
+			"a1295bdc15463ce3c8d1f09df8eca6b688605b0e70a896b437f9acbfdc19920e"},
+		{"test.411.progressive.jpg", nil, "99d0eff049da5300c8c0922ff4162a5df5949261e257b26129eebe9559bc6e2b",
+			"b923da5c824a6e6dcb959e4c6ecc3d1b002869d7df9a715664f4598585f4a700"},
+		{"test.422.progressive.jpg", nil, "0589a80937e2a11b0c15979fc100590227dca74c9083f9e0a56e2fda123519c6",
+			"f8786431b924b3494a903a59e8af5b527478f985a3d4f9bc5a2932bc73de3e61"},
+		{"test.440.progressive.jpg", nil, "7bcd5efdb56c9048975d759cdf56f0308658326cc98a272926f8ccdaddddaa8c",
+			"7701ff34576ee3ddad9f88a1b37e395f1afad8d3d89b06c9b7506839bf48bbde"},
+		{"test.444.progressive.jpg", nil, "c5a085288488f91a13b24e182d361b06413fe8a6ddb87fa75ffcfb3dad22bbcd",
+			"4cb71bc64a4477ae574e2f80c87302bcb7b1fa07a2d5b82284c6f0538555ccc9"},
+		{"test.gray.progressive.jpg", nil, "3ab9ee21adb648649523814b2a1a4596e546cdb0571f9cd37b520aca8cd057d6",
+			"51381fba543c9a6fdca072238b487d89321ab4615875b8dc9e0d7fa15e643479"},
+		{"test.rgb.progressive.jpg", nil, "c540ce10a2b06c7e35969019d0d90189c5b6b30b98d5cd2539b62f57b197c10b",
+			"8a3a44e7492a8a65aa1d7207cf6a25a0a0a28e824a5d7c7a053c667cdc03adb3"},
+		{"test.420.progressive.odd.jpg", nil, "e00c9145033098427eb6689553cb2448f5e9ca6cf75fa8ac5ea090efe675928c",
+			"bc312447d5aa8c00b24c586d92b9fd24d4fcff5425d8f774c3d2d07ed3dd032b"},
+		{"test.420.progressive.jpg", &Options{ScaleDenom: 2}, "652e8e8edb805a716e82866dba36462ab693a338cbcaabd094201a727325458b", ""},
+		{"test.420.progressive.jpg", &Options{ScaleDenom: 4}, "6317fe9fbe2cef4ec60a6b7c3eaabcef53d718e7bf103555a6cf02c5c9bd9558", ""},
+		{"test.420.progressive.jpg", &Options{ScaleDenom: 8}, "bdc1ebe95fda5de255967bec0b44142e46c9793d47ddf079ae63de0519d39c52", ""},
+		{"test.420.progressive.jpg", &Options{ToRGBA: true}, "b609a528713dd5ccc3e54f69bc1ebe0369259322c26e25205fdb79a93776d0ab",
+			"000d00aa1e6d6fd541724a3ce9c48e6518f36229d3f0b4a78c0e69f49c450be3"},
+		{"test.420.progressive.odd.jpg", &Options{ScaleDenom: 2}, "9b6e6f5bb06478a88d411ea0e30c5a393a35083ca3c3d2ec3ab74c93ed6f112c", ""},
 	}
 
 	for _, tc := range cases {
@@ -93,8 +119,13 @@ func TestDecodeParityPinned(t *testing.T) {
 			t.Fatalf("%s: %v", tc.file, err)
 		}
 
-		if got := parityPixelHash(img); got != tc.want {
-			t.Errorf("%s (opts %+v): decoded pixels hash to %s, want %s", tc.file, tc.opts, got, tc.want)
+		want := tc.want
+		if islowIDCT() && tc.islow != "" {
+			want = tc.islow
+		}
+
+		if got := parityPixelHash(img); got != want {
+			t.Errorf("%s (opts %+v): decoded pixels hash to %s, want %s", tc.file, tc.opts, got, want)
 		}
 	}
 }
@@ -128,6 +159,10 @@ func orientationTagged(data []byte, orientation uint16) []byte {
 // CMYK frame is the one case that stays RGBA after rotation and the only one
 // whose final buffer is allocated after the EXIF segment is read.
 func TestDecodeParityCMYKAutoRotate(t *testing.T) {
+	eachTier(t, testDecodeParityCMYKAutoRotate)
+}
+
+func testDecodeParityCMYKAutoRotate(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("testdata", "test.cmyk.jpg"))
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +183,11 @@ func TestDecodeParityCMYKAutoRotate(t *testing.T) {
 		t.Fatalf("rotated bounds are %dx%d, want the transposed %dx%d", b.Dx(), b.Dy(), rb.Dy(), rb.Dx())
 	}
 
-	const want = "ab590cbb23cff03ae764248df8155c4cca16f888d2c9673e4f2da8d54c29a602"
+	want := "ab590cbb23cff03ae764248df8155c4cca16f888d2c9673e4f2da8d54c29a602"
+	if islowIDCT() {
+		want = "a7a1f4a824528fdeffc4344e2699ea9c56fd834d57a7e5954c42c7f7a6318e7a"
+	}
+
 	if got := parityPixelHash(img); got != want {
 		t.Errorf("rotated CMYK pixels hash to %s, want %s", got, want)
 	}
@@ -290,4 +329,82 @@ func TestFastDCMatchesVLC(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestDecodeISLOWWithinAAN decodes every committed stream with each
+// instruction set and checks the stored samples against the scalar decode:
+// the ISLOW transform may move a sample by one level, never more, and the
+// geometry and every other stage must match exactly. Corrupted streams can hold
+// coefficient blocks no 8-bit encoder produces, where the transforms may
+// differ further, so only their errors and geometry are compared.
+func TestDecodeISLOWWithinAAN(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("testdata", "*.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tiers := simdTiers()
+	defer setTier(tiers[len(tiers)-1])
+
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		setTier(tiers[0])
+
+		ref, refErr := Decode(bytes.NewReader(data), nil)
+
+		for _, tier := range tiers[1:] {
+			setTier(tier)
+
+			img, err := Decode(bytes.NewReader(data), nil)
+			if (err == nil) != (refErr == nil) {
+				t.Fatalf("%s [%s]: error %v, scalar error %v", file, tier, err, refErr)
+			}
+
+			if err != nil {
+				continue
+			}
+
+			got, want := parityPlanes(img), parityPlanes(ref)
+			if len(got) != len(want) || img.Bounds() != ref.Bounds() {
+				t.Fatalf("%s [%s]: decoded %T %v, scalar %T %v", file, tier, img, img.Bounds(), ref, ref.Bounds())
+			}
+
+			if strings.Contains(file, "corrupted") {
+				continue
+			}
+
+			for p := range got {
+				if len(got[p]) != len(want[p]) {
+					t.Fatalf("%s [%s]: plane %d holds %d samples, scalar %d", file, tier, p, len(got[p]), len(want[p]))
+				}
+
+				for i := range got[p] {
+					d := int(got[p][i]) - int(want[p][i])
+					if max(d, -d) > idctTolerance() {
+						t.Fatalf("%s [%s]: plane %d sample %d is %d, scalar %d", file, tier, p, i, got[p][i], want[p][i])
+					}
+				}
+			}
+		}
+	}
+}
+
+// parityPlanes returns the sample planes of a native decode.
+func parityPlanes(img image.Image) [][]byte {
+	switch m := img.(type) {
+	case *image.YCbCr:
+		return [][]byte{m.Y, m.Cb, m.Cr}
+	case *image.Gray:
+		return [][]byte{m.Pix}
+	case *image.RGBA:
+		return [][]byte{m.Pix}
+	case *image.NRGBA:
+		return [][]byte{m.Pix}
+	}
+
+	return nil
 }

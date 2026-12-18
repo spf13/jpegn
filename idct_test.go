@@ -3,6 +3,7 @@ package jpegn
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -100,6 +101,14 @@ func idctHelper(block *[64]int32) [64]byte {
 	return out
 }
 
+// withinIdctTolerance reports whether an IDCT sample is close enough to the
+// expected AAN value for the active instruction set.
+func withinIdctTolerance(got, want byte) bool {
+	d := int(got) - int(want)
+
+	return max(d, -d) <= idctTolerance()
+}
+
 // printBlock is a helper for formatting an 8x8 block for readable test output.
 func printBlock(t *testing.T, block []byte) {
 	var buf bytes.Buffer
@@ -138,7 +147,8 @@ func testIdctDC(t *testing.T) {
 }
 
 // TestIdctAC verifies the IDCT implementation for a general case with AC coefficients.
-// This tests the main logic of the AAN fast IDCT algorithm.
+// The expected pixels come from the AAN transform; the AVX2 ISLOW transform
+// may differ by one level (see idctTolerance).
 func TestIdctAC(t *testing.T) {
 	eachTier(t, testIdctAC)
 }
@@ -148,7 +158,7 @@ func testIdctAC(t *testing.T) {
 	pixels := idctHelper(&block)
 
 	for i, want := range idctTestPixelsAC {
-		if got := pixels[i]; got != want {
+		if got := pixels[i]; !withinIdctTolerance(got, want) {
 			t.Errorf("IDCT AC mismatch at index %d: got %d, want %d", i, got, want)
 			t.Log("Got pixels:")
 			printBlock(t, pixels[:])
@@ -179,7 +189,7 @@ func testIdctACStrided(t *testing.T) {
 		for c := 0; c < 8; c++ {
 			want := idctTestPixelsAC[r*8+c]
 			got := out[r*stride+c]
-			if got != want {
+			if !withinIdctTolerance(got, want) {
 				t.Errorf("IDCT AC (strided) mismatch at row %d, col %d: got %d, want %d", r, c, got, want)
 
 				// De-stride the output for easier comparison printing
@@ -210,7 +220,7 @@ func testIdctFullBlock(t *testing.T) {
 	pixels := idctHelper(&block)
 
 	for i, want := range idctTestPixelsFull {
-		if got := pixels[i]; got != want {
+		if got := pixels[i]; !withinIdctTolerance(got, want) {
 			t.Errorf("IDCT Full Block mismatch at index %d: got %d, want %d", i, got, want)
 			t.Log("Got pixels:")
 			printBlock(t, pixels[:])
@@ -283,7 +293,8 @@ func benchmarkIdct(b *testing.B) {
 }
 
 // TestIdctMatchesScalar checks the assembly IDCT against the pure Go one up to
-// dequantLimit, the magnitude the decoder clamps coefficients to.
+// dequantLimit, the magnitude the decoder clamps coefficients to: exactly for
+// the AAN transform the SSE tier shares, within idctTolerance for AVX2.
 func TestIdctMatchesScalar(t *testing.T) {
 	eachTier(t, testIdctMatchesScalar)
 }
@@ -308,10 +319,181 @@ func testIdctMatchesScalar(t *testing.T) {
 			idct(&blk, got, 0, 8)
 
 			for i := range want {
-				if got[i] != want[i] {
-					t.Fatalf("limit %d case %d: pixel %d got %d, want %d", lim, n, i, got[i], want[i])
+				if !withinIdctTolerance(got[i], want[i]) {
+					t.Fatalf("limit %d case %d: pixel %d got %d, want %d (tolerance %d)", lim, n, i, got[i], want[i], idctTolerance())
 				}
 			}
+		}
+	}
+}
+
+// idctFloatReference is the exact 8x8 inverse DCT in float64, rounded,
+// level-shifted by 128 and clamped to a byte like the integer transforms.
+func idctFloatReference(in *[64]int32) [64]byte {
+	// Separable: columns first, then rows.
+	var tmp [64]float64
+
+	for v := range 8 {
+		for x := range 8 {
+			var sum float64
+			for u := range 8 {
+				sum += float64(in[v*8+u]) * idctBasis[u][x]
+			}
+
+			tmp[v*8+x] = sum
+		}
+	}
+
+	var out [64]byte
+
+	for y := range 8 {
+		for x := range 8 {
+			var sum float64
+			for v := range 8 {
+				sum += tmp[v*8+x] * idctBasis[v][y]
+			}
+
+			out[y*8+x] = byte(min(max(math.Round(sum/4)+128, 0), 255))
+		}
+	}
+
+	return out
+}
+
+// idctBasis[u][x] is C(u)·cos((2x+1)uπ/16), with C(0) = 1/√2.
+var idctBasis = func() (b [8][8]float64) {
+	for u := range 8 {
+		for x := range 8 {
+			b[u][x] = math.Cos(float64((2*x+1)*u) * math.Pi / 16)
+			if u == 0 {
+				b[u][x] = math.Sqrt2 / 2
+			}
+		}
+	}
+
+	return b
+}()
+
+// fdctFloat is the exact forward DCT of a block of signed samples, rounded to
+// integers and clamped to the 12-bit coefficient range, as IEEE 1180 feeds
+// the transform under test.
+func fdctFloat(px *[64]float64) [64]int32 {
+	var tmp [64]float64
+
+	for y := range 8 {
+		for u := range 8 {
+			var sum float64
+			for x := range 8 {
+				sum += px[y*8+x] * idctBasis[u][x]
+			}
+
+			tmp[y*8+u] = sum
+		}
+	}
+
+	var out [64]int32
+
+	for v := range 8 {
+		for u := range 8 {
+			var sum float64
+			for y := range 8 {
+				sum += tmp[y*8+u] * idctBasis[v][y]
+			}
+
+			out[v*8+u] = int32(min(max(math.Round(sum/4), -2048), 2047))
+		}
+	}
+
+	return out
+}
+
+// TestIdctIEEE1180 runs the IEEE 1180-1990 (ISO/IEC 23002-1) accuracy
+// procedure against every instruction set: 10000 random sample blocks per
+// range and sign, forward-transformed in float64, then inverse-transformed by
+// idct and by the exact reference. The 8-bit output limits each error to the
+// samples the decoder can store, so the procedure adds the [-128, 127] range
+// those samples span to the standard's three.
+func TestIdctIEEE1180(t *testing.T) {
+	eachTier(t, testIdctIEEE1180)
+}
+
+func testIdctIEEE1180(t *testing.T) {
+	blocks := 10000
+	if testing.Short() {
+		blocks = 1000
+	}
+
+	ranges := []struct{ lo, hi int }{{-256, 255}, {-5, 5}, {-300, 300}, {-128, 127}}
+
+	for _, r := range ranges {
+		for _, sign := range []float64{1, -1} {
+			rng := rand.New(rand.NewSource(1180))
+
+			var sumErr, sumSq [64]float64
+
+			peak := 0
+
+			for range blocks {
+				var px [64]float64
+				for i := range px {
+					px[i] = sign * float64(r.lo+rng.Intn(r.hi-r.lo+1))
+				}
+
+				coef := fdctFloat(&px)
+				want := idctFloatReference(&coef)
+
+				in := coef
+				got := make([]byte, 64)
+				idct(&in, got, 0, 8)
+
+				for i := range got {
+					e := int(got[i]) - int(want[i])
+					peak = max(peak, e, -e)
+					sumErr[i] += float64(e)
+					sumSq[i] += float64(e * e)
+				}
+			}
+
+			var totErr, totSq, worstMSE, worstMean float64
+
+			for i := range 64 {
+				totErr += sumErr[i]
+				totSq += sumSq[i]
+				worstMSE = max(worstMSE, sumSq[i]/float64(blocks))
+				worstMean = max(worstMean, math.Abs(sumErr[i])/float64(blocks))
+			}
+
+			n := float64(64 * blocks)
+			overallMSE := totSq / n
+			overallMean := math.Abs(totErr) / n
+
+			t.Logf("range [%d,%d] sign %+.0f: peak %d, pixel mse %.4f, overall mse %.4f, pixel mean %.4f, overall mean %.5f",
+				r.lo, r.hi, sign, peak, worstMSE, overallMSE, worstMean, overallMean)
+
+			switch {
+			case peak > 1:
+				t.Errorf("range [%d,%d] sign %+.0f: peak error %d > 1", r.lo, r.hi, sign, peak)
+			case worstMSE > 0.06:
+				t.Errorf("range [%d,%d] sign %+.0f: pixel mse %.4f > 0.06", r.lo, r.hi, sign, worstMSE)
+			case overallMSE > 0.02:
+				t.Errorf("range [%d,%d] sign %+.0f: overall mse %.4f > 0.02", r.lo, r.hi, sign, overallMSE)
+			case worstMean > 0.015:
+				t.Errorf("range [%d,%d] sign %+.0f: pixel mean error %.4f > 0.015", r.lo, r.hi, sign, worstMean)
+			case overallMean > 0.0015:
+				t.Errorf("range [%d,%d] sign %+.0f: overall mean error %.5f > 0.0015", r.lo, r.hi, sign, overallMean)
+			}
+		}
+	}
+
+	// An all-zero block must decode to exactly mid-gray.
+	var zero [64]int32
+
+	got := make([]byte, 64)
+	idct(&zero, got, 0, 8)
+
+	for i, v := range got {
+		if v != 128 {
+			t.Fatalf("all-zero block: pixel %d is %d, want 128", i, v)
 		}
 	}
 }
