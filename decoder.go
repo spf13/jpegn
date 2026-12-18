@@ -48,6 +48,8 @@ type decoder struct {
 	markerHit           bool                      // True if a marker was hit during bit reading.
 	eobRun              int                       // Global End-of-Block run counter (progressive AC).
 	block               [64]int32                 // Temporary storage for a single 8x8 block of DCT coefficients (natural order).
+	blockAlt            [64]int32                 // Second scratch block; consecutive blocks alternate so the clear never aliases the previous IDCT's reads.
+	blkToggle           bool                      // Alternates the baseline scratch block between block and blockAlt.
 	rstInterval         int                       // Restart interval in MCUs, for error resilience.
 	pixels              []byte                    // Final decoded pixel data (RGBA buffer).
 	subsampleRatio      image.YCbCrSubsampleRatio // The detected YCbCr subsampling ratio.

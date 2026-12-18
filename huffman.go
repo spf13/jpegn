@@ -18,8 +18,10 @@ type huffTable struct {
 	// fastAC maps fastACBits of look-ahead to value<<8|run<<4|length; zero means use getVLC.
 	fastAC [1 << fastACBits]int16
 
-	// fastDC maps fastDCBits of look-ahead to length<<8|magnitude-bits for a
-	// code whose value bits also fit in the window; zero means use getVLC.
+	// fastDC maps fastDCBits of look-ahead to (difference+128)<<4|total-bits
+	// for a code whose magnitude bits also fit in the window; zero means use
+	// getVLC. The difference is the sign-extended DC value itself, so the fast
+	// path only has to undo the bias and subtract the bit count.
 	fastDC [1 << fastDCBits]int16
 
 	// For length l in [9,16]: code c is valid if c <= maxcode[l], symbol values[c+delta[l]].
@@ -110,8 +112,11 @@ func buildHuff(t *huffTable, counts *[16]uint8, values []byte) error {
 	return nil
 }
 
-// buildFastDC derives t.fastDC from t.lut: one 8-bit window holds both the code
-// and its magnitude bits, so the DC symbol needs no second lookup.
+// buildFastDC derives t.fastDC from t.lut: one 8-bit window holds the code,
+// its magnitude bits, and the decoded difference itself, so the DC fast path
+// needs neither a shift nor a sign extension. The entry packs the difference
+// biased by 128 above the total bit count, which keeps EOB and every coded
+// value distinct from the zero "slow path" marker.
 func buildFastDC(t *huffTable) {
 	for i := range t.fastDC {
 		e := t.lut[i]
@@ -120,7 +125,12 @@ func buildFastDC(t *huffTable) {
 		t.fastDC[i] = 0
 
 		if l != 0 && l+size <= fastDCBits {
-			t.fastDC[i] = int16(l<<8 | size)
+			v := 0
+			if size != 0 {
+				v = signExtend(i>>(fastDCBits-l-size)&(1<<size-1), size)
+			}
+
+			t.fastDC[i] = int16((v+128)<<4 | (l + size))
 		}
 	}
 }
@@ -133,8 +143,12 @@ func buildFastAC(t *huffTable) {
 
 		t.fastAC[i] = 0
 
-		if size != 0 && l+size <= fastACBits {
-			if v := signExtend(i>>(fastACBits-l-size)&(1<<size-1), size); v >= -128 && v < 128 {
+		if l != 0 && l+size <= fastACBits {
+			if size == 0 {
+				// EOB and ZRL carry no magnitude bits: the run nibble alone
+				// tells them apart from a coded value, which is never zero.
+				t.fastAC[i] = int16(l | int(e>>12)<<4)
+			} else if v := signExtend(i>>(fastACBits-l-size)&(1<<size-1), size); v >= -128 && v < 128 {
 				t.fastAC[i] = int16(v<<8 | int(e>>12)<<4 | (l + size))
 			}
 		}

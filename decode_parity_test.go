@@ -3,6 +3,7 @@ package jpegn
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"image"
@@ -150,5 +151,143 @@ func TestDecodeParityCMYKAutoRotate(t *testing.T) {
 	const want = "ab590cbb23cff03ae764248df8155c4cca16f888d2c9673e4f2da8d54c29a602"
 	if got := parityPixelHash(img); got != want {
 		t.Errorf("rotated CMYK pixels hash to %s, want %s", got, want)
+	}
+}
+
+// TestFastACMatchesVLC pins the fused AC table against the general VLC path:
+// every entry the fast table can resolve must consume the same number of bits
+// and yield the same value (or the same EOB/ZRL symbol) as getVLC. The slow
+// path is fed the same nine look-ahead bits padded with ones, so a code is
+// never cut short by missing data.
+func TestFastACMatchesVLC(t *testing.T) {
+	for _, tbl := range []*huffTable{&defaultACLumaHuff, &defaultACChromaHuff} {
+		for i := range tbl.fastAC {
+			e := tbl.fastAC[i]
+			if e == 0 {
+				continue
+			}
+
+			d := newDecoder()
+			d.buf = uint64(i)<<(64-fastACBits) | (1<<(64-fastACBits) - 1)
+			d.bufBits = 64
+
+			var code uint8
+			value := d.getVLC(tbl, &code)
+
+			if used, want := 64-d.bufBits, int(e&15); used != want {
+				t.Fatalf("entry %#x consumed %d bits, fused table says %d", i, used, want)
+			}
+
+			if e>>8 == 0 {
+				if run := int(e>>4) & 15; run != 0 && run != 15 {
+					t.Fatalf("entry %#x encodes an invalid zero-value run %d", i, run)
+				}
+
+				if code != 0x00 && code != 0xF0 {
+					t.Fatalf("entry %#x resolved to symbol %#x, want EOB or ZRL", i, code)
+				}
+
+				if e>>4&15 == 15 && code != 0xF0 {
+					t.Fatalf("entry %#x resolves to %#x, want ZRL", i, code)
+				}
+
+				continue
+			}
+
+			if value != int(e>>8) {
+				t.Fatalf("entry %#x decodes to %d, fused table says %d", i, value, int(e>>8))
+			}
+
+			if code&15 == 0 {
+				t.Fatalf("entry %#x carries a value but symbol %#x has no magnitude bits", i, code)
+			}
+		}
+	}
+}
+
+// TestDCOnlyFillMatchesIDCT checks the constant tile the DC-only fast path
+// writes against the IDCT for every coefficient a dequantized DC can hold.
+func TestDCOnlyFillMatchesIDCT(t *testing.T) {
+	const stride = 16
+
+	for dc := int32(-dequantLimit); dc <= dequantLimit; dc++ {
+		blk := [64]int32{0: dc}
+		want := make([]byte, stride*8)
+		idct(&blk, want, 0, stride)
+
+		v := uint64(clamp(((dc<<3)+32)>>6 + 128))
+		v |= v << 8
+		v |= v << 16
+		v |= v << 32
+
+		got := make([]byte, stride*8)
+		for y := range 8 {
+			binary.LittleEndian.PutUint64(got[y*stride:], v)
+		}
+
+		for y := range 8 {
+			for x := range 8 {
+				if got[y*stride+x] != want[y*stride+x] {
+					t.Fatalf("dc %d: fast fill wrote %d at (%d,%d), IDCT writes %d",
+						dc, got[y*stride+x], x, y, want[y*stride+x])
+				}
+			}
+		}
+	}
+}
+
+// TestDecodeTruncatedTail decodes a stream cut one byte at a time from its
+// end: the entropy loop decides whether to refill on the bytes that remain,
+// so the final marker and the empty tail must never panic.
+func TestDecodeTruncatedTail(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "test.420.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for cut := 1; cut <= 16; cut++ {
+		tail := data[:len(data)-cut]
+
+		img, err := Decode(bytes.NewReader(tail), nil)
+		if err != nil {
+			continue
+		}
+
+		cfg, err := DecodeConfig(bytes.NewReader(tail))
+		if err != nil {
+			t.Fatalf("cut %d bytes off the tail: decode succeeded but config failed: %v", cut, err)
+		}
+
+		if b := img.Bounds(); b.Dx() != cfg.Width || b.Dy() != cfg.Height {
+			t.Fatalf("cut %d bytes off the tail: decoded %dx%d, config says %dx%d", cut, b.Dx(), b.Dy(), cfg.Width, cfg.Height)
+		}
+	}
+}
+
+// TestFastDCMatchesVLC pins the fused DC table against the general VLC path:
+// every entry it can resolve must consume the same number of bits and yield
+// the same signed difference as getVLC reading the same eight look-ahead bits.
+func TestFastDCMatchesVLC(t *testing.T) {
+	for _, tbl := range []*huffTable{&defaultDCLumaHuff, &defaultDCChromaHuff} {
+		for i := range tbl.fastDC {
+			e := tbl.fastDC[i]
+			if e == 0 {
+				continue
+			}
+
+			d := newDecoder()
+			d.buf = uint64(i)<<(64-fastDCBits) | (1<<(64-fastDCBits) - 1)
+			d.bufBits = 64
+
+			value := d.getVLC(tbl, nil)
+
+			if used, want := 64-d.bufBits, int(e&15); used != want {
+				t.Fatalf("entry %#x consumed %d bits, fused table says %d", i, used, want)
+			}
+
+			if want := int(e>>4) - 128; value != want {
+				t.Fatalf("entry %#x decodes to %d, fused table says %d", i, value, want)
+			}
+		}
 	}
 }

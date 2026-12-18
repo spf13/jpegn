@@ -1,6 +1,9 @@
 package jpegn
 
-import "math/bits"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // Entropy Decoding
 
@@ -59,8 +62,15 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 	var code uint8
 	var value int
 
-	// This clears the array to zeros.
-	d.block = [64]int32{}
+	// Alternate between two scratch blocks and clear the one the previous
+	// block's IDCT did not read, so this store never waits on those loads.
+	blk := &d.block
+	if d.blkToggle {
+		blk = &d.blockAlt
+	}
+	d.blkToggle = !d.blkToggle
+
+	*blk = [64]int32{}
 
 	// Cache pointers to tables used in the loop.
 	// Quantization table is stored in natural order (row-major), not zigzag.
@@ -75,13 +85,9 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 
 	if bits := d.bufBits; bits >= fastDCBits {
 		if e := dcHuff.fastDC[(d.buf>>uint(bits-fastDCBits))&(1<<fastDCBits-1)]; e != 0 {
-			l, size := int(e>>8), int(e&15)
-			bits -= l + size
+			bits -= int(e & 15)
 			d.bufBits = bits
-
-			if size != 0 {
-				value = signExtend(int(d.buf>>uint(bits))&(1<<size-1), size)
-			}
+			value = int(e>>4) - 128
 		} else {
 			value = d.getVLC(dcHuff, nil)
 		}
@@ -92,7 +98,7 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 	// If they do, we might proceed with potentially corrupted data if d.markerHit isn't checked here.
 
 	c.dcPred += value
-	d.block[0] = dequant(c.dcPred, qt[0])
+	blk[0] = dequant(c.dcPred, qt[0])
 
 	// Decode AC coefficients.
 	coef := 1 // coef is the zigzag index.
@@ -103,9 +109,26 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 
 	for coef <= 63 {
 		if bits < 16 && !d.markerHit {
-			d.buf, d.bufBits = buf, bits
-			d.showBits(16)
-			buf, bits = d.buf, d.bufBits
+			// Inline refill: a 4-byte word without a 0xFF byte is the common
+			// case, and it lands in the buffer exactly as showBits would.
+			buf &= (uint64(1) << uint(bits)) - 1
+
+			if d.size >= 4 {
+				if v := binary.BigEndian.Uint32(d.jpegData[d.pos:]); (^v-0x01010101)&v&0x80808080 == 0 {
+					buf = buf<<32 | uint64(v)
+					bits += 32
+					d.pos += 4
+					d.size -= 4
+				}
+			}
+
+			// Stuffed bytes, a marker, or a short tail still need the full
+			// path, which also re-checks the buffer before appending.
+			if bits < 16 {
+				d.buf, d.bufBits = buf, bits
+				d.showBits(16)
+				buf, bits = d.buf, d.bufBits
+			}
 		}
 
 		var e int16
@@ -115,6 +138,26 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 
 		if e != 0 {
 			bits -= int(e & 15)
+
+			if e>>8 == 0 {
+				// The fused table also carries EOB and ZRL: neither has
+				// magnitude bits, so a zero value with run 0 ends the block
+				// and run 15 skips sixteen zeros.
+				run := int(e>>4) & 15
+				if run == 15 {
+					coef += 16
+
+					continue
+				}
+
+				if run != 0 {
+					d.buf, d.bufBits = buf, bits
+					d.panic(ErrSyntax)
+				}
+
+				break
+			}
+
 			coef += int(e>>4) & 15
 			value = int(e >> 8)
 		} else {
@@ -146,16 +189,34 @@ func (d *decoder) decodeBlock(c *component, outOffset int) {
 		naturalIndex := zz[coef]
 
 		// Dequantize using the natural index.
-		d.block[naturalIndex] = dequant(value, qt[naturalIndex])
+		blk[naturalIndex] = dequant(value, qt[naturalIndex])
 
 		coef++
 	}
 
 	d.buf, d.bufBits = buf, bits
 
+	// A block whose only non-zero coefficient is DC decodes to a constant
+	// 8x8 tile, so fill it directly instead of running the full IDCT. Both
+	// the assembly and the scalar IDCT agree on this value for such a block.
+	if coef == 1 && d.scaleDenom == 1 && len(c.pixels) > 0 && outOffset >= 0 &&
+		outOffset < len(c.pixels) && len(c.pixels)-outOffset >= 7*c.stride+8 {
+		v := uint64(clamp(((blk[0]<<3)+32)>>6 + 128))
+		v |= v << 8
+		v |= v << 16
+		v |= v << 32
+
+		out := c.pixels[outOffset:]
+		for y := 0; y < 8; y++ {
+			binary.LittleEndian.PutUint64(out[y*c.stride:], v)
+		}
+
+		return
+	}
+
 	// Perform IDCT (in-place into the output pixel buffer).
 	// Use scaled IDCT if scaling is enabled
-	idctScaled(&d.block, c.pixels, outOffset, c.stride, d.scaleDenom)
+	idctScaled(blk, c.pixels, outOffset, c.stride, d.scaleDenom)
 }
 
 // decodeScan decodes the image scan data. It dispatches to the baseline or progressive decoder.
