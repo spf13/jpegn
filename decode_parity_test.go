@@ -275,6 +275,58 @@ func TestDCOnlyFillMatchesIDCT(t *testing.T) {
 	}
 }
 
+// TestDecodeTruncatedRSTParity decodes test.420.progressive.rst.jpg cut one
+// byte before, at, and one byte after the 0xFF of every restart marker, at
+// every output scale. Progressive AC refinement refills the bit buffer ahead
+// of the symbols it reads; a refill that swallows the lone 0xFF of a truncated
+// restart marker leaves no bytes behind for the restart handler, so the scan
+// after it decodes differently. The digests pin the pixels of every cut and
+// scale to what the demand-only decoder produced, so a refill that reaches
+// past the data shows up as a changed stream instead of a silently different
+// image.
+func TestDecodeTruncatedRSTParity(t *testing.T) {
+	eachTier(t, testDecodeTruncatedRSTParity)
+}
+
+func testDecodeTruncatedRSTParity(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "test.420.progressive.rst.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := "67258d6ed61e916695211c4744d8c649a5c919abdf20c4f18401a6ec45b77a45"
+	if islowIDCT() {
+		want = "84f5b4c7ac5c19db10ecbe17fc90a2979c800e18885f12ef871ebb1f5296db79"
+	}
+
+	digest := sha256.New()
+
+	for i := 0; i+1 < len(data); i++ {
+		if data[i] != 0xFF || data[i+1]&0xF8 != 0xD0 {
+			continue
+		}
+
+		for cut := i - 1; cut <= i+1; cut++ {
+			for _, sc := range []int{1, 2, 4, 8} {
+				fmt.Fprintf(digest, "%d/%d:", cut, sc)
+
+				img, err := Decode(bytes.NewReader(data[:cut]), &Options{ScaleDenom: sc})
+				if err != nil {
+					fmt.Fprintf(digest, "error %v", err)
+
+					continue
+				}
+
+				digest.Write([]byte(parityPixelHash(img)))
+			}
+		}
+	}
+
+	if got := hex.EncodeToString(digest.Sum(nil)); got != want {
+		t.Errorf("truncated restart markers decode to %s, want %s", got, want)
+	}
+}
+
 // TestDecodeTruncatedTail decodes a stream cut one byte at a time from its
 // end: the entropy loop decides whether to refill on the bytes that remain,
 // so the final marker and the empty tail must never panic.

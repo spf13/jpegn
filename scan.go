@@ -870,124 +870,194 @@ func bandMask(lo, hi int) uint64 {
 	return (^uint64(0) >> (63 - uint(hi))) & (^uint64(0) << uint(lo))
 }
 
+// refillReserve is how many bytes must remain before the refinement passes
+// refill the bit buffer ahead of what they read. showBits treats a lone
+// terminal 0xFF as data, which leaves d.size at 0 and hides the restart marker
+// that byte introduces, and a refill that runs ahead changes where a truncated
+// tail runs dry. Keeping the final bytes on the demand path keeps every cut of
+// a restart marker decoding as it does without a refill.
+const refillReserve = 64
+
 // refineBlock implements progressive AC refinement working directly on the
-// block's coefficients and its non-zero mask word.
+// coefficient buffer and the block's non-zero mask.
+//
+// The bit buffer lives in locals across the block. Each symbol's run is
+// resolved with mask arithmetic rather than one position at a time, and the
+// correction bits for the non-zero coefficients it passes are read in one
+// batch. Whenever too few bits are buffered the shared bitstream helpers take
+// over, so markers, restart boundaries and truncated streams read exactly as
+// they do bit by bit.
 func (d *decoder) refineBlock(c *component, offset int, mask *uint64, t *huffTable, zigStart, zigEnd, delta int32, remainingBlocks int) {
 	coefs := c.coeffs[offset : offset+64 : offset+64]
 	band := bandMask(int(zigStart), int(zigEnd))
 	m := *mask
 
 	zig := zigStart
+	buf, nb := d.buf, d.bufBits
 
-loop:
 	for zig <= zigEnd {
-		z := int32(0)
-
-		// Ultra-fast path with 8-bit lookup
-		var symbol int
-
-		if d.bufBits >= 8 && !d.markerHit {
-			value8 := (d.buf >> (d.bufBits - 8)) & 0xFF
-			if entry := t.lut[value8]; entry != 0 {
-				d.bufBits -= int(entry & 0xFF)
-				symbol = int(entry >> 8)
-			} else {
-				symbol = d.getHuffSymbol(t)
-			}
-		} else {
-			symbol = d.getHuffSymbol(t)
+		// Refilling ahead of the symbol needs data to spare: see refillReserve.
+		if nb < 32 && !d.markerHit && d.size > refillReserve {
+			d.buf, d.bufBits = buf, nb
+			d.showBits(32)
+			buf, nb = d.buf, d.bufBits
 		}
 
-		val0 := int32(symbol >> 4)   // run of zeroes
-		val1 := int32(symbol & 0x0f) // category/size
+		var symbol int
 
-		switch val1 {
-		case 0: // EOB or ZRL
-			if val0 != 0x0f { // EOB
-				eobRun := int32(1) << val0
-				if val0 > 0 {
-					eobRun += int32(d.getBits(int(val0)))
-				}
-
-				maxRun := int32(remainingBlocks)
-				if eobRun > maxRun {
-					eobRun = maxRun // Clamp EOB run (JPEG standard Annex G.2.3)
-				}
-
-				d.eobRun = int(eobRun - 1)
-
-				break loop
+		switch {
+		case nb >= 16:
+			if e := t.lut[(buf>>(nb-8))&0xFF]; e != 0 {
+				nb -= int(e & 0xFF)
+				symbol = int(e >> 8)
+			} else if n, code, ok := t.decodeLong(uint32(buf>>(nb-16)) & 0xFFFF); ok {
+				nb -= n
+				symbol = int(code)
 			}
-			// ZRL - fall through to refine existing coefficients
+		case nb >= 8 && d.size <= refillReserve && !d.markerHit:
+			// The look-ahead a refill would take is not there; resolve the
+			// code from the byte already buffered and let a miss fall back to
+			// getHuffSymbol, which demands no more than a symbol needs.
+			if e := t.lut[(buf>>(nb-8))&0xFF]; e != 0 {
+				nb -= int(e & 0xFF)
+				symbol = int(e >> 8)
+			} else {
+				d.buf, d.bufBits = buf, nb
+				symbol = d.getHuffSymbol(t)
+				buf, nb = d.buf, d.bufBits
+			}
+		default:
+			d.buf, d.bufBits = buf, nb
+			symbol = d.getHuffSymbol(t)
+			buf, nb = d.buf, d.bufBits
+		}
+
+		run := symbol >> 4 // zero coefficients to skip
+		var z int16
+
+		switch symbol & 0x0f {
+		case 0: // EOB or ZRL
+			if run != 0x0f { // EOB
+				eobRun := 1 << run
+				if run > 0 {
+					if nb >= run {
+						nb -= run
+						eobRun += int((buf >> nb) & (1<<run - 1))
+					} else {
+						d.buf, d.bufBits = buf, nb
+						eobRun += d.getBits(run)
+						buf, nb = d.buf, d.bufBits
+					}
+				}
+
+				// Clamp EOB run (JPEG standard Annex G.2.3).
+				d.eobRun = min(eobRun, remainingBlocks) - 1
+
+				// Refine the non-zero coefficients left in this block before the
+				// run takes effect for the blocks that follow.
+				d.buf, d.bufBits = d.refineBits(coefs, m&band&(^uint64(0)<<uint(zig)), int16(delta), buf, nb)
+				*mask = m
+
+				return
+			}
+			// ZRL: skip 16 zero coefficients, refining existing ones in passing.
 		case 1: // New non-zero coefficient
-			bit := d.getBit()
-			z = delta
+			z = int16(delta)
+
+			var bit uint64
+			if nb > 0 {
+				nb--
+				bit = (buf >> nb) & 1
+			} else {
+				d.buf, d.bufBits = buf, nb
+				bit = uint64(d.getBit())
+				buf, nb = d.buf, d.bufBits
+			}
+
 			if bit == 0 {
 				z = -z
 			}
 		default:
-			// Invalid symbol for a refinement scan
-			// We continue processing as best effort, though the stream is technically invalid.
-			continue loop
+			// Invalid symbol for a refinement scan; continue as best effort.
+			continue
 		}
 
-		// R counts zero coefficients to skip; non-zero ones are refined in passing.
-		nz := val0
-		for zig <= zigEnd {
-			if (m>>uint(zig))&1 == 0 {
-				if nz == 0 {
-					// Found target zero position - place coefficient here
-					break
-				}
-				nz--
-			} else {
-				// Refine existing non-zero coefficient
-				// getBit() returns 0 gracefully if markerHit or EOF
-				if d.getBit() != 0 {
-					u := zz[zig]
-					if coefs[u] >= 0 {
-						coefs[u] += int16(delta)
-					} else {
-						coefs[u] -= int16(delta)
-					}
-				}
-			}
-			zig++
+		// The new coefficient lands on the (run+1)-th zero position from zig
+		// on; every non-zero coefficient before it gets a correction bit.
+		ahead := band & (^uint64(0) << uint(zig))
+		free := ahead &^ m
+
+		for i := run; i > 0 && free != 0; i-- {
+			free &= free - 1
 		}
 
-		if zig > zigEnd {
-			break loop
+		target := zigEnd + 1
+		if free != 0 {
+			target = int32(bits.TrailingZeros64(free))
 		}
 
-		// Set new coefficient if we have one
+		buf, nb = d.refineBits(coefs, ahead&m&(1<<uint(target)-1), int16(delta), buf, nb)
+
+		if target > zigEnd {
+			break
+		}
+
 		if z != 0 {
-			coefs[zz[zig]] = int16(z)
-			m |= 1 << uint(zig)
+			coefs[zz[target]] = z
+			m |= 1 << uint(target)
 		}
 
-		zig++
+		zig = target + 1
 	}
 
-	// Refine any remaining non-zero coefficients in this block (if loop broke
-	// due to an EOB run starting). This refinement must happen before the EOB
-	// run takes effect for the subsequent blocks. The mask enumerates the
-	// non-zero positions directly, in ascending zigzag order.
-	rest := m & (^uint64(0) << uint(zig)) & band
-	for rest != 0 {
-		k := bits.TrailingZeros64(rest)
-		rest &= rest - 1
-
-		if d.getBit() != 0 {
-			u := zz[k]
-			if coefs[u] >= 0 {
-				coefs[u] += int16(delta)
-			} else {
-				coefs[u] -= int16(delta)
-			}
-		}
-	}
-
+	d.buf, d.bufBits = buf, nb
 	*mask = m
+}
+
+// refineBits reads one correction bit for each zigzag position in sel, in
+// ascending order, and moves each corrected coefficient delta further from
+// zero. buf and nb are the caller's bit buffer, returned updated. Past a
+// marker or the end of data the bits read as zero, as getBit returns them.
+func (d *decoder) refineBits(coefs []int16, sel uint64, delta int16, buf uint64, nb int) (uint64, int) {
+	coefs = coefs[:64]
+
+	// Refilling ahead of the correction bits needs data to spare: see
+	// refillReserve. Without a refill each bit comes from getBit, exactly as
+	// it does past the end of the data.
+	if nb < bits.OnesCount64(sel) && !d.markerHit && d.size > refillReserve {
+		d.buf, d.bufBits = buf, nb
+		d.showBits(57)
+		buf, nb = d.buf, d.bufBits
+	}
+
+	for sel != 0 {
+		k := bits.TrailingZeros64(sel)
+		sel &= sel - 1
+
+		var bit int16
+		if nb > 0 {
+			nb--
+			bit = int16((buf >> nb) & 1)
+		} else {
+			d.buf, d.bufBits = buf, nb
+			bit = int16(d.getBit())
+			buf, nb = d.buf, d.bufBits
+		}
+
+		u := zz[k&63]
+		coefs[u] = refineCoef(coefs[u], delta, bit)
+	}
+
+	return buf, nb
+}
+
+// refineCoef applies one correction bit to a non-zero coefficient: when bit
+// is 1 it moves v delta further from zero, keeping its sign. Branchless, as
+// the bits are close to random.
+func refineCoef(v, delta, bit int16) int16 {
+	s := v >> 15
+
+	return v + ((delta & -bit) ^ s - s)
 }
 
 // refineBlockEOB refines existing non-zero coefficients in a block during EOB run processing
@@ -997,24 +1067,9 @@ func (d *decoder) refineBlockEOB(c *component, offset, blockIndex, ss, se, al in
 	}
 
 	coefs := c.coeffs[offset : offset+64 : offset+64]
-	delta := int16(1 << al)
+	sel := c.masks[blockIndex] & bandMask(ss, se)
 
-	// Refine existing non-zero coefficients in the spectral range
-	// getBit() returns 0 gracefully if markerHit or EOF
-	m := c.masks[blockIndex] & bandMask(ss, se)
-	for m != 0 {
-		k := bits.TrailingZeros64(m)
-		m &= m - 1
-
-		u := zz[k]
-		if d.getBit() != 0 {
-			if coefs[u] >= 0 {
-				coefs[u] += delta
-			} else {
-				coefs[u] -= delta
-			}
-		}
-	}
+	d.buf, d.bufBits = d.refineBits(coefs, sel, int16(1<<al), d.buf, d.bufBits)
 }
 
 // postProcessProgressive performs dequantization and IDCT after all progressive scans are complete.
@@ -1070,11 +1125,20 @@ func (d *decoder) postProcessProgressive() error {
 					continue
 				}
 
-				// Clear work block and dequantize
-				// Branchless dequant; writing all 64 also zero-fills, no clear needed.
-				coefs := c.coeffs[coeffOffset : coeffOffset+64]
-				for k := 0; k < 64; k++ {
-					d.block[k] = dequant(int(coefs[k]), qt[k])
+				// Clear the work block and dequantize only the coefficients the
+				// block's mask marks as non-zero (by zigzag index; bit 0 is DC).
+				coefs := c.coeffs[coeffOffset : coeffOffset+64 : coeffOffset+64]
+				d.block = [64]int32{}
+
+				nz := uint64(1)
+				if blockIndex < len(c.masks) {
+					nz |= c.masks[blockIndex]
+				}
+
+				for nz != 0 {
+					u := zz[bits.TrailingZeros64(nz)&63]
+					nz &= nz - 1
+					d.block[u] = dequant(int(coefs[u]), qt[u])
 				}
 
 				// Apply IDCT to pixel buffer
